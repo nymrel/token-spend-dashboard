@@ -12,11 +12,11 @@ const result = window.JBTokens.analyzeCSV({
 
 | Input | Contract |
 | --- | --- |
-| `csv` | Required string, comma-separated header plus usage records. Quoted commas/newlines and a leading UTF-8 BOM are supported. |
+| `csv` | Required string, comma-separated header plus usage records. Quoted commas/newlines, doubled quotes, CRLF and a leading UTF-8 BOM are supported. Misplaced quotes are rejected rather than splicing tokens. |
 | `columns` | Optional object overriding detected `date`, `model`, `in`, `out`, `cost` roles. Indexes are zero-based integers, distinct and in range; `-1` explicitly means absent. Unspecified roles retain detection. A model and at least one token/cost column are required. |
 | `prices` | Optional array of `{match, in, out}`. Rates are finite nonnegative numbers in USD per million tokens. Match is a nonempty, case-insensitive substring; the first matching row wins. `[]` explicitly means no rates. |
 
-Omitted prices use the source's editable **estimates**, never the person's current local edits. They are not a promise of current provider rates. Supply explicit verified rates and record the exact source revision alongside the result for reproducible costing. A cost column takes precedence over token estimates. Supplied mapped numeric cells must be valid; a blank observed cost is an error rather than zero. Token counts must be nonnegative safe integers. Absent token columns contribute zero; a blank model is grouped as `(unlabeled)`, matching the existing ledger.
+Omitted prices use the source's editable **estimates**, never the person's current local edits. They are not a promise of current provider rates. Supply explicit verified rates and record the exact source revision alongside the result for reproducible costing. A cost column takes precedence over token estimates. Generic cost headers are interpreted as USD amounts. Explicit non-USD or rate/scaled-unit cost headers are rejected. When a currency-code column is supplied, every observed cost record must identify USD. No FX or unit conversion is performed. Supplied mapped numeric cells must be valid; a blank observed cost is an error rather than zero. Token counts must be nonnegative safe integers. Numeric cells allow ordinary decimals/scientific notation or properly grouped thousands, not embedded whitespace, malformed commas, or repeated dollar signs. A single optional dollar prefix is allowed only for USD cost; valid negative credits and zero remain numeric. Absent token columns contribute zero; a blank model is grouped as `(unlabeled)`, matching the existing ledger.
 
 The output always contains `schema_version: 1`, `status`, `errors`, `warnings`, and `result`:
 
@@ -30,9 +30,10 @@ Result fields: `currency` (USD), `cost_basis` (`observed` or `estimated`), `cost
 | --- | --- |
 | `INVALID_REQUEST` | Provide csv text and supported optional fields only. |
 | `EMPTY_INPUT`, `INVALID_HEADER`, `NO_DATA_RECORDS` | Supply a usage export with a header and data. |
-| `UNCLOSED_QUOTE`, `ROW_WIDTH` | Correct the incomplete quote or record structure. |
+| `UNCLOSED_QUOTE`, `MALFORMED_QUOTE`, `ROW_WIDTH` | Correct the incomplete or misplaced quote or record structure. |
 | `COLUMNS_REQUIRED`, `INVALID_COLUMNS` | Supply explicit valid column indexes. |
 | `INVALID_NUMBER` | Correct the identified numeric cell; do not guess missing cost. |
+| `UNSUPPORTED_CURRENCY`, `UNSUPPORTED_UNIT` | Supply USD amounts, not another currency or a rate/minor unit. A header error has record null and the mapped column index; a row currency error identifies its record and column. |
 | `INVALID_PRICES` | Supply valid nonnegative numeric rates and nonempty matches. |
 | `ROW_LIMIT_EXCEEDED` | Split into batches of at most 100,000 data records. Unlike the interactive page's visibly capped view, this method rejects oversized input instead of returning a misleading complete result. |
 | `NUMERIC_OVERFLOW` | Correct extreme values or split the input. |

@@ -304,7 +304,7 @@
           <button type="button" class="hx" id="hintClose" aria-label="Dismiss hint">×</button>
         </div>
 
-        <p class="tool-intro">Drop in a CSV from the Anthropic Console (Usage) or the OpenAI Platform (Usage). Token Ledger reads the columns automatically. No cost column? It estimates from token counts.</p>
+        <p class="tool-intro">Drop in a CSV from the Anthropic Console (Usage) or the OpenAI Platform (Usage). Token Ledger reads the columns automatically. Cost columns must contain USD amounts, not cents, other currencies, or rates. No cost column? It estimates from token counts.</p>
 
         <label class="field" for="csvInput">
           <span class="lab">Paste your usage export <span class="code-chip">date, model, tokens</span></span>
@@ -627,12 +627,21 @@
     if (v >= 10) return "$" + Math.round(v);
     return "$" + v.toFixed(2);
   }
-  function num(s) {
+  // Parse only a complete, consistently grouped value. Do not erase embedded
+  // whitespace, arbitrary commas, or monetary symbols from token counts.
+  function num(s, role) {
     if (s == null) return NaN;
-    var t = String(s).replace(/[$,\s]/g, "");
-    if (t === "") return NaN;
-    var v = parseFloat(t);
-    return isFinite(v) ? v : NaN;
+    var t = String(s).trim();
+    if (role === "cost") {
+      // One optional USD dollar symbol, on either side of the optional sign.
+      t = t.replace(/^(?:([+-])?\$|\$([+-])?)/, function (_, before, after) { return before || after || ""; });
+    }
+    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(t) &&
+        !/^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/i.test(t)) return NaN;
+    var value = Number(t.replace(/,/g, ""));
+    if (!Number.isFinite(value)) return NaN;
+    if (role !== "cost" && (!Number.isSafeInteger(value) || value < 0)) return NaN;
+    return value;
   }
   function debounce(fn, ms) {
     var t;
@@ -668,37 +677,44 @@
 
   /* ---------- CSV parser (RFC-4180-ish state machine) ---------- */
   function parseCSV(text, maxDataRows) {
-    var rows = [], row = [], field = "", inQ = false;
+    var rows = [], row = [], field = "", inQ = false, quoteClosed = false;
     var i = 0, n = text.length, truncated = false;
-    function pushField() { row.push(field); field = ""; }
+    function pushField() { row.push(field); field = ""; quoteClosed = false; }
     function pushRow() {
       var blank = (row.length === 1 && row[0].trim() === "");
       if (!blank) rows.push(row);
       row = [];
     }
+    function malformed() { return { rows: [], truncated: false, error: "MALFORMED_QUOTE" }; }
     while (i < n) {
       var c = text.charAt(i);
       if (inQ) {
         if (c === '"') {
           if (text.charAt(i + 1) === '"') { field += '"'; i += 2; continue; }
-          inQ = false; i++; continue;
-        }
-        field += c; i++; continue;
-      } else {
-        if (c === '"') { inQ = true; i++; continue; }
-        if (c === ",") { pushField(); i++; continue; }
-        if (c === "\r") { i++; continue; }
-        if (c === "\n") {
-          pushField(); pushRow(); i++;
-          if (maxDataRows && rows.length > maxDataRows + 1) { truncated = true; break; }
-          continue;
+          inQ = false; quoteClosed = true; i++; continue;
         }
         field += c; i++; continue;
       }
+      if (c === ",") { pushField(); i++; continue; }
+      if (c === "\r" || c === "\n") {
+        // CRLF is one record separator; bare CR is also a separator,
+        // never something to silently delete from an unquoted amount.
+        pushField(); pushRow();
+        i += (c === "\r" && text.charAt(i + 1) === "\n") ? 2 : 1;
+        if (maxDataRows && rows.length > maxDataRows + 1) { truncated = true; break; }
+        continue;
+      }
+      if (quoteClosed) return malformed();
+      if (c === '"') {
+        if (field !== "") return malformed();
+        inQ = true; i++; continue;
+      }
+      field += c; i++;
     }
-    if (!truncated && (field !== "" || row.length > 0)) { pushField(); pushRow(); }
-    if (truncated) { rows = rows.slice(0, maxDataRows + 1); }
-    return { rows: rows, truncated: truncated, error: inQ ? "UNCLOSED_QUOTE" : null };
+    if (inQ) return { rows: [], truncated: false, error: "UNCLOSED_QUOTE" };
+    if (!truncated && (field !== "" || row.length > 0 || quoteClosed)) { pushField(); pushRow(); }
+    if (truncated) rows = rows.slice(0, maxDataRows + 1);
+    return { rows: rows, truncated: truncated, error: null };
   }
 
   /* ---------- column detection ---------- */
@@ -713,6 +729,25 @@
     }
     return -1;
   }
+  function normalizedHeading(header) {
+    return String(header).trim().replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+  }
+  function isCurrencyHeading(header) {
+    return /^(?:(?:cost|spend|amount|price|billing|total|iso)_)?currency(?:_iso)?(?:_code)?$/.test(normalizedHeading(header));
+  }
+  function costColumn(headers, used) {
+    var excluded = used.slice();
+    headers.forEach(function (header, index) {
+      if (isCurrencyHeading(header)) excluded.push(index);
+    });
+    // If the source has an explicit USD amount, prefer it to generic or
+    // alternate-currency cost columns irrespective of their order.
+    for (var i = 0; i < headers.length; i++) {
+      if (excluded.indexOf(i) >= 0) continue;
+      if (/^(?:(?:cost|spend|amount|price|total)_usd|usd_(?:cost|spend|amount|price|total))$/.test(normalizedHeading(headers[i]))) return i;
+    }
+    return detect(headers, ["cost", "spend", "amount", "price", "total"], excluded, "token");
+  }
   function detectAll(headers) {
     var used = [], map = {};
     map.date = detect(headers, ["usage_date", "start_time", "timestamp", "created", "date"], used);
@@ -723,7 +758,7 @@
     if (map.in >= 0) used.push(map.in);
     map.out = detect(headers, ["output_tokens", "completion_tokens", "n_generated_tokens", "generated_tokens", "output"], used);
     if (map.out >= 0) used.push(map.out);
-    map.cost = detect(headers, ["cost", "spend", "amount", "price", "total"], used, "token");
+    map.cost = costColumn(headers, used);
     if (map.cost >= 0) used.push(map.cost);
     return map;
   }
@@ -760,9 +795,9 @@
     for (var r = 0; r < rows.length; r++) {
       var row = rows[r];
       var mName = map.model >= 0 ? String(cell(row, map.model)).trim() : "";
-      var inT = num(cell(row, map.in)); if (isNaN(inT)) inT = 0;
-      var outT = num(cell(row, map.out)); if (isNaN(outT)) outT = 0;
-      var costRaw = map.cost >= 0 ? num(cell(row, map.cost)) : NaN;
+      var inT = num(cell(row, map.in), "in"); if (isNaN(inT)) inT = 0;
+      var outT = num(cell(row, map.out), "out"); if (isNaN(outT)) outT = 0;
+      var costRaw = map.cost >= 0 ? num(cell(row, map.cost), "cost") : NaN;
 
       var hasData = (mName !== "") || inT > 0 || outT > 0 || (map.cost >= 0 && !isNaN(costRaw));
       if (!hasData) { skipped++; continue; }
@@ -1548,6 +1583,7 @@
   }
 
   function csvProblem(parsed) {
+    if (parsed.error === "MALFORMED_QUOTE") return { code: "MALFORMED_QUOTE", message: "A CSV quote is misplaced. Quote an entire field and double any quotation marks inside it, then try again." };
     if (parsed.error) return { code: "UNCLOSED_QUOTE", message: "A quoted value is unfinished. Close its quotation mark and try again." };
     if (!parsed.rows.length) return { code: "EMPTY_INPUT", message: "Choose a usage CSV or paste its contents to start." };
     if (parsed.rows[0].length < 2) return { code: "INVALID_HEADER", message: "This needs a header row with comma-separated columns. Export a CSV from your provider and try again." };
@@ -1563,19 +1599,58 @@
       }) || agg.days.some(function (day) { return !Number.isFinite(day.cost); });
   }
 
+  function observedCostHeaderProblem(header, column) {
+    var label = String(header);
+    var normalized = normalizedHeading(header);
+    var terms = normalized.split("_");
+    // Intl's recognized ISO currency codes are local/browser metadata, not
+    // rates. Keep common codes as a fallback on older engines.
+    var currencyCodes = ["USD","EUR","GBP","JPY","CAD","AUD","NZD","CHF","CNY","INR","KRW","SGD","HKD","BRL","MXN","ZAR","SEK","NOK","DKK","PLN","RUB","AED","SAR","TRY","IDR","PHP","THB","VND","MYR","ILS","TWD","CLP","COP","ARS","PEN","EGP","NGN","KES","UAH","CZK","HUF","RON","ISK","BHD","KWD","QAR","OMR"];
+    try {
+      if (typeof Intl.supportedValuesOf === "function") currencyCodes = Intl.supportedValuesOf("currency");
+    } catch (e) { /* Common-currency fallback above. */ }
+    var otherCurrency = terms.some(function (term) {
+      var code = term.toUpperCase();
+      return code !== "USD" && currencyCodes.indexOf(code) >= 0;
+    });
+    if (otherCurrency || /(?:^|_)(?:euro|euros|yen|pounds|sterling|yuan|rupee|rupees|ruble|rubles|franc|francs)(?:_|$)/.test(normalized) || /[€£¥￥₹₩₽₺₱₪₴₫₦₡₲₵₭₮₸₼₾]/.test(label) || isCurrencyHeading(header)) {
+      return { code: "UNSUPPORTED_CURRENCY", record: null, column: column,
+        message: "The mapped cost column “" + label + "” is not an unambiguous USD amount. Use a USD cost column or remove the cost column to estimate from tokens." };
+    }
+    if (/(?:^|_)(?:cent|cents|minor|micro|micros|microunits|microdollars|millis|pence|paise|per|rate)(?:_|$)/.test(normalized)) {
+      return { code: "UNSUPPORTED_UNIT", record: null, column: column,
+        message: "The mapped cost column “" + label + "” is a rate or scaled unit, not a USD amount. Supply USD amounts or remove it to estimate from tokens." };
+    }
+    return null;
+  }
+
   function rowProblem(rows, headers, map) {
     var numeric = ["in", "out", "cost"];
+    var currencyColumns = [];
+    if (map.cost >= 0) {
+      var headerProblem = observedCostHeaderProblem(headers[map.cost], map.cost);
+      if (headerProblem) return headerProblem;
+      headers.forEach(function (header, index) {
+        if (isCurrencyHeading(header)) currencyColumns.push(index);
+      });
+    }
     for (var r = 0; r < rows.length; r++) {
       if (rows[r].length !== headers.length) return { code: "ROW_WIDTH", record: r + 1, column: null,
         message: "Usage record " + (r + 1) + " has a different number of columns. Check commas and quoted values." };
+      for (var c = 0; c < currencyColumns.length; c++) {
+        var currencyIndex = currencyColumns[c];
+        if (String(rows[r][currencyIndex]).trim().toUpperCase() !== "USD") {
+          return { code: "UNSUPPORTED_CURRENCY", record: r + 1, column: currencyIndex,
+            message: "Usage record " + (r + 1) + " must explicitly declare USD in “" + headers[currencyIndex] + "”. Mixed or unknown currencies are not converted." };
+        }
+      }
       for (var f = 0; f < numeric.length; f++) {
         var role = numeric[f], index = map[role];
         if (index < 0) continue;
-        var raw = String(rows[r][index]).replace(/[$,\s]/g, "");
-        var value = Number(raw);
-        if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(raw) || !Number.isFinite(value) || (role !== "cost" && (!Number.isSafeInteger(value) || value < 0))) {
+        var value = num(rows[r][index], role);
+        if (!Number.isFinite(value)) {
           return { code: "INVALID_NUMBER", record: r + 1, column: index,
-            message: "Usage record " + (r + 1) + " needs a valid " + (role === "cost" ? "cost" : "nonnegative whole token count") + " in “" + headers[index] + "”. Correct that value and try again." };
+            message: "Usage record " + (r + 1) + " needs a valid " + (role === "cost" ? "cost in USD" : "nonnegative whole token count") + " in “" + headers[index] + "”. Correct that value and try again." };
         }
       }
     }
