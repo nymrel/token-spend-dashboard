@@ -595,7 +595,7 @@
   var actionBar = $("actionBar"), exportBtnMobile = $("exportBtnMobile"), clearBtnMobile = $("clearBtnMobile");
   var pasteOffer = $("pasteOffer"), pasteLoad = $("pasteLoad"), pasteDismiss = $("pasteDismiss");
   var pendingPaste = "";
-  var loadVersion = 0;
+  var loadVersion = 0, activeReader = null, pasteTimer = null;
 
   /* ---------- helpers ---------- */
   function esc(s) {
@@ -611,6 +611,7 @@
   }
   function fmtUSD(n) {
     if (!isFinite(n)) n = 0;
+    if (n !== 0 && Math.abs(n) < 0.01) return (n < 0 ? "−" : "") + "<$0.01";
     return "$" + addCommas(n.toFixed(2));
   }
   function fmtInt(n) { return addCommas(Math.round(n || 0)); }
@@ -625,7 +626,7 @@
     if (v >= 1e6) return "$" + (v / 1e6).toFixed(1).replace(/\.0$/, "") + "M";
     if (v >= 1e3) return "$" + (v / 1e3).toFixed(1).replace(/\.0$/, "") + "k";
     if (v >= 10) return "$" + Math.round(v);
-    return "$" + v.toFixed(2);
+    return fmtUSD(v);
   }
   // Parse only a complete, consistently grouped value. Do not erase embedded
   // whitespace, arbitrary commas, or monetary symbols from token counts.
@@ -638,9 +639,23 @@
     }
     if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(t) &&
         !/^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/i.test(t)) return NaN;
-    var value = Number(t.replace(/,/g, ""));
-    if (!Number.isFinite(value)) return NaN;
-    if (role !== "cost" && (!Number.isSafeInteger(value) || value < 0)) return NaN;
+    var plain = t.replace(/,/g, "");
+    var literal = plain.match(/^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i);
+    if (!literal) return NaN;
+    var fraction = literal[3] || "", digits = literal[2] + fraction;
+    var nonzero = /[1-9]/.test(digits);
+    var value = Number(plain);
+    // A submitted nonzero charge cannot become an observed zero through
+    // floating-point underflow. Token integrality must be lexical, not rounded.
+    if (!Number.isFinite(value) || (value === 0 && nonzero)) return NaN;
+    if (role !== "cost") {
+      if (!Number.isSafeInteger(value) || value < 0) return NaN;
+      if (nonzero) {
+        var scale = Number(literal[4] || "0") - fraction.length;
+        if (!Number.isFinite(scale)) return NaN;
+        if (scale < 0 && (-scale > digits.length || /[1-9]/.test(digits.slice(scale)))) return NaN;
+      }
+    }
     return value;
   }
   function debounce(fn, ms) {
@@ -733,20 +748,47 @@
     return String(header).trim().replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
   }
   function isCurrencyHeading(header) {
-    return /^(?:(?:cost|spend|amount|price|billing|total|iso)_)?currency(?:_iso)?(?:_code)?$/.test(normalizedHeading(header));
+    // Keep explicit code metadata even when the label spells out ISO 4217.
+    return /^(?:(?:cost|spend|amount|price|billing|total|iso|iso_4217|invoice|transaction|charge|usage)_)*currency(?:_(?:iso|4217|code|name|symbol))*$/.test(normalizedHeading(header));
+  }
+  function monetaryHeading(header) {
+    var normalized = normalizedHeading(header);
+    return /(?:^|_)(?:cost|spend|amount|price)(?:_|$)/.test(normalized) ||
+      /^(?:usd_total|total_usd)$/.test(normalized);
   }
   function costColumn(headers, used) {
+    var explicit = [], generic = [], unsupported = [];
+    headers.forEach(function (header, index) {
+      if (used.indexOf(index) >= 0 || isCurrencyHeading(header) || !monetaryHeading(header)) return;
+      var problem = observedCostHeaderProblem(header, index);
+      if (problem) { unsupported.push(index); return; }
+      var label = normalizedHeading(header);
+      if (/(?:^|_)usd(?:_|$)/.test(label)) explicit.push({index:index,total:/(?:^|_)total(?:_|$)/.test(label)});
+      else generic.push(index);
+    });
+    // Prefer an explicit total USD amount to unqualified cost or an alternate
+    // currency/rate. If only an invalid monetary column exists, surface its
+    // exact column error rather than silently treating it as absent.
+    explicit.sort(function (a,b) { return Number(b.total)-Number(a.total) || a.index-b.index; });
+    if (explicit.length) return explicit[0].index;
+    if (generic.length) return generic[0];
+    return unsupported.length ? unsupported[0] : -1;
+  }
+  function tokenColumn(headers, used, keys, bare) {
     var excluded = used.slice();
     headers.forEach(function (header, index) {
-      if (isCurrencyHeading(header)) excluded.push(index);
+      var label = normalizedHeading(header);
+      if (monetaryHeading(header) || isCurrencyHeading(header) || /(?:^|_)(?:requests?|calls?|quantity|rate)(?:_|$)/.test(label)) excluded.push(index);
     });
-    // If the source has an explicit USD amount, prefer it to generic or
-    // alternate-currency cost columns irrespective of their order.
-    for (var i = 0; i < headers.length; i++) {
-      if (excluded.indexOf(i) >= 0) continue;
-      if (/^(?:(?:cost|spend|amount|price|total)_usd|usd_(?:cost|spend|amount|price|total))$/.test(normalizedHeading(headers[i]))) return i;
+    for (var k = 0; k < keys.length; k++) {
+      for (var i = 0; i < headers.length; i++) {
+        if (excluded.indexOf(i) < 0 && normalizedHeading(headers[i]).indexOf(keys[k]) >= 0) return i;
+      }
     }
-    return detect(headers, ["cost", "spend", "amount", "price", "total"], excluded, "token");
+    for (var i = 0; i < headers.length; i++) {
+      if (excluded.indexOf(i) < 0 && normalizedHeading(headers[i]) === bare) return i;
+    }
+    return -1;
   }
   function detectAll(headers) {
     var used = [], map = {};
@@ -754,9 +796,9 @@
     if (map.date >= 0) used.push(map.date);
     map.model = detect(headers, ["model_name", "model_version", "model"], used);
     if (map.model >= 0) used.push(map.model);
-    map.in = detect(headers, ["input_tokens", "prompt_tokens", "n_context_tokens", "context_tokens", "input"], used);
+    map.in = tokenColumn(headers, used, ["input_tokens", "prompt_tokens", "n_context_tokens", "context_tokens"], "input");
     if (map.in >= 0) used.push(map.in);
-    map.out = detect(headers, ["output_tokens", "completion_tokens", "n_generated_tokens", "generated_tokens", "output"], used);
+    map.out = tokenColumn(headers, used, ["output_tokens", "completion_tokens", "n_generated_tokens", "generated_tokens"], "output");
     if (map.out >= 0) used.push(map.out);
     map.cost = costColumn(headers, used);
     if (map.cost >= 0) used.push(map.cost);
@@ -888,7 +930,7 @@
 
     statGrid.innerHTML =
       tile(partial ? "Known spend (partial)" : "Total spend",
-        hasPricedModels ? fmtUSD(agg.totalCost) : "Unknown",
+        hasPricedModels ? esc(fmtUSD(agg.totalCost)) : "Unknown",
         partial ? "missing model prices" : spendNote, spendEst) +
       tile("Total tokens", fmtCompact(agg.totalTokens), rangeNote, false) +
       tile("Days covered", agg.hasDate ? String(agg.days.length) : "—", agg.hasDate ? dayNote : "no date column", false) +
@@ -918,7 +960,7 @@
         html +=
           '<div class="mbar">' +
           '<div class="mbar-top"><span class="mname" title="' + esc(m.name) + '">' + esc(m.name) + "</span>" +
-          '<span class="mval">' + (unknown ? "No price set" : fmtUSD(m.cost)) +
+          '<span class="mval">' + (unknown ? "No price set" : esc(fmtUSD(m.cost))) +
           (unknown ? "" : ' <span class="pct">' + pct.toFixed(1) + "%</span>") + "</span></div>" +
           '<div class="meter"><i style="width:' + w.toFixed(1) + '%"></i></div>' +
           "</div>";
@@ -1040,14 +1082,14 @@
         '<td class="rt">' + fmtInt(m.req) + "</td>" +
         '<td class="rt">' + fmtInt(m.inTok) + "</td>" +
         '<td class="rt">' + fmtInt(m.outTok) + "</td>" +
-        '<td class="rt">' + (missingPrice(agg, m) ? "No price set" : fmtUSD(m.cost)) + "</td></tr>";
+        '<td class="rt">' + (missingPrice(agg, m) ? "No price set" : esc(fmtUSD(m.cost))) + "</td></tr>";
     }
     body += "</tbody>";
     var foot = "<tfoot><tr><td>" + (partialEstimate(agg) ? "Known subtotal" : "Total") + "</td>" +
       '<td class="rt">' + fmtInt(tReq) + "</td>" +
       '<td class="rt">' + fmtInt(tIn) + "</td>" +
       '<td class="rt">' + fmtInt(tOut) + "</td>" +
-      '<td class="rt">' + fmtUSD(tCost) + "</td></tr></tfoot>";
+      '<td class="rt">' + esc(fmtUSD(tCost)) + "</td></tr></tfoot>";
     dataTable.innerHTML = head + body + foot;
   }
 
@@ -1247,11 +1289,26 @@
     if (!previous) resetOutput();
   }
 
+  function beginInput() {
+    var version = ++loadVersion;
+    if (pasteTimer !== null) { clearTimeout(pasteTimer); pasteTimer = null; }
+    var old = activeReader;
+    activeReader = null;
+    if (old && old.readyState === FileReader.LOADING) { try { old.abort(); } catch (e) {} }
+    return version;
+  }
+  function markReading() {
+    pendingImport = null;
+    var previous = !!(state.agg && state.agg.models.length);
+    rejectedInput = previous;
+    setCsvValidity("ok", "Reading new usage…" + (previous ? " Your previous ledger is still shown and available to export." : ""));
+    exportLabels(previous);
+  }
   function loadText(text, sourceLabel, isSample) {
     text = text || "";
-    var version = ++loadVersion;
+    var version = beginInput();
     if (text.length > BIG_TEXT) {
-      setCsvValidity("ok", "Reading your CSV…");
+      markReading();
       setTimeout(function () {
         if (version === loadVersion) loadTextNow(text, sourceLabel, isSample);
       }, 0);
@@ -1309,28 +1366,39 @@
   }
 
   /* ---------- input wiring ---------- */
-  var onPaste = debounce(function () {
-    var hasText = !!csvInput.value.trim();
-    loadText(csvInput.value, hasText ? "pasted" : "", false);
-    if (!hasText) { resetOutput(); mapbar.hidden = true; setCsvValidity("none"); }
-    hidePasteOffer();
-  }, 250);
+  function onPaste() {
+    var text = csvInput.value;
+    var version = beginInput();
+    markReading();
+    pasteTimer = setTimeout(function () {
+      if (version !== loadVersion) return;
+      pasteTimer = null;
+      var hasText = !!text.trim();
+      loadText(text, hasText ? "pasted" : "", false);
+      if (!hasText) { resetOutput(); mapbar.hidden = true; setCsvValidity("none"); }
+      hidePasteOffer();
+    }, 250);
+  }
   csvInput.addEventListener("input", onPaste);
 
   function readFile(f) {
     if (!f) return;
-    var version = ++loadVersion;
+    var version = beginInput();
+    markReading();
     var reader = new FileReader();
+    activeReader = reader;
     reader.onload = function () {
       if (version !== loadVersion) return;
+      activeReader = null;
       var text = String(reader.result || "");
-      // avoid stuffing very large files into the textarea DOM
+      // Avoid stuffing very large files into the textarea DOM.
       if (text.length <= 200000) csvInput.value = text;
       else csvInput.value = "";
       loadText(text, f.name, false);
     };
     reader.onerror = function () {
       if (version !== loadVersion) return;
+      activeReader = null;
       rejectImport({message: "Could not read that file. Choose it again or paste its contents."});
     };
     reader.readAsText(f);
@@ -1356,7 +1424,7 @@
   function doClear() {
     pendingImport = null;
     rejectedInput = false;
-    ++loadVersion; state.agg = null; exportLabels(false);
+    beginInput(); state.agg = null; exportLabels(false);
     csvInput.value = "";
     csvFile.value = "";
     fileChip.textContent = "";
@@ -1375,6 +1443,12 @@
   clearBtn.addEventListener("click", doClear);
   if (clearBtnMobile) clearBtnMobile.addEventListener("click", doClear);
 
+  function exportCost(n) {
+    var fixed = n.toFixed(4);
+    // Keep the existing four-decimal CSV format, except when rounding would
+    // counterfeit a true observed/estimated nonzero amount as numeric zero.
+    return n !== 0 && Number(fixed) === 0 ? String(n) : fixed;
+  }
   function doExport() {
     var agg = state.agg;
     if (!agg || !agg.models.length) return;
@@ -1386,16 +1460,16 @@
       tReq += m.req; tIn += m.inTok; tOut += m.outTok; tCost += m.cost;
       var unknown = missingPrice(agg, m);
       rows.push([m.name, m.req, Math.round(m.inTok), Math.round(m.outTok),
-        unknown ? "" : m.cost.toFixed(4), unknown ? "missing_price" : (agg.estimated ? "estimated" : "observed")]);
+        unknown ? "" : exportCost(m.cost), unknown ? "missing_price" : (agg.estimated ? "estimated" : "observed")]);
     }
     rows.push(["TOTAL", tReq, Math.round(tIn), Math.round(tOut),
-      partialEstimate(agg) ? "" : tCost.toFixed(4),
+      partialEstimate(agg) ? "" : exportCost(tCost),
       partialEstimate(agg) ? "partial" : (agg.estimated ? "estimated" : "observed")]);
     var csv = rows.map(function (r) {
       return r.map(function (v) {
         var s = String(v);
         /* neutralize formula-leading cells (= + - @) so spreadsheets won't execute them */
-        if (/^[=+\-@\t\r]/.test(s) && !/^-?\d+(\.\d+)?$/.test(s)) s = "'" + s;
+        if (/^[=+\-@\t\r]/.test(s) && !/^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(s)) s = "'" + s;
         return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
       }).join(",");
     }).join("\r\n");
@@ -1617,9 +1691,14 @@
       return { code: "UNSUPPORTED_CURRENCY", record: null, column: column,
         message: "The mapped cost column “" + label + "” is not an unambiguous USD amount. Use a USD cost column or remove the cost column to estimate from tokens." };
     }
-    if (/(?:^|_)(?:cent|cents|minor|micro|micros|microunits|microdollars|millis|pence|paise|per|rate)(?:_|$)/.test(normalized)) {
+    // Raw punctuation and micro symbols can disappear in normalizedHeading;
+    // check them before granting total-amount authority. Known count/quantity
+    // headers are never monetary even when manually selected.
+    var rawScaledOrRate = /[\/µμ]/.test(label) || /(?:^|[^a-z])(?:[umkgt]usd)(?:[^a-z]|$)/i.test(label);
+    var componentCost = monetaryHeading(header) && /(?:^|_)(?:input|output|prompt|completion|cached|cache|reasoning)(?:_|$)/.test(normalized);
+    if (rawScaledOrRate || componentCost || /(?:^|_)(?:cent|cents|minor|micro|micros|microunits|microdollars|millis|mills|pence|paise|per|rate|unit|units|thousand|million|billion|\d+[kmb]|requests?|calls?|counts?|quantity|tokens?)(?:_|$)/.test(normalized)) {
       return { code: "UNSUPPORTED_UNIT", record: null, column: column,
-        message: "The mapped cost column “" + label + "” is a rate or scaled unit, not a USD amount. Supply USD amounts or remove it to estimate from tokens." };
+        message: "The mapped cost column “" + label + "” is a component, counter, rate or scaled unit, not a total USD amount. Supply total USD amounts or remove it to estimate from tokens." };
     }
     return null;
   }
